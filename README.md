@@ -29,7 +29,12 @@ Two pieces were built from scratch:
    RGB565 framebuffer at 800×480 and integrates with the radio's AppLink IPC so the head unit
    can launch and terminate it like a stock app.
 2. **`patches/mlpi-performance.diff`** — performance fixes for the Pi-side
-   [mirror-link-pi](https://github.com/) server (`mlpi`) that serves the framebuffer.
+   [mirror-link-pi](https://github.com/rsyrnicki/mirror-link-pi) server (`mlpi`) that serves the
+   framebuffer.
+
+The Android Auto side is **not** this repo's work: the Pi runs an OpenAuto-derived receiver and a
+small local H.264 forwarder (`tap`) that hands access units to `mlpi` over TCP 5700. See
+[Credits](#credits).
 
 ---
 
@@ -126,6 +131,22 @@ same toolchain as the viewer.
 Details, addresses and measurements: `docs/`.
 
 ---
+
+## Credits
+
+This project stands on other people's work. None of the following is vendored here except the
+zlib sources, which carry their own licence.
+
+| Component | Used for | Author / link | Licence |
+|---|---|---|---|
+| **OpenAuto** + **aasdk** | Android Auto head-unit emulation on the Pi: the receiver that speaks the AA protocol, decodes nothing itself, and feeds the H.264 stream to the local `tap` forwarder | Michal Szwaj / f1x.studio — https://github.com/f1xpl/openauto | GPL-3.0 |
+| **tap** (local H.264 forwarder) | Takes access units from the OpenAuto side and republishes them on `127.0.0.1:5700` as length-prefixed messages for `mlpi` | part of the Pi setup, not in this repo | — |
+| **mirror-link-pi** (`mlpi`) | MirrorLink/VNC server on the Pi; `patches/mlpi-performance.diff` is a patch against it | Robert Syrnicki — https://github.com/rsyrnicki/mirror-link-pi | GPL-3.0 |
+| **zlib** | `inflate` sources shipped in `viewer/vncview/` from an earlier compressed-encoding attempt | Jean-loup Gailly & Mark Adler — https://zlib.net | zlib |
+| **BlueZ** | Bluetooth stack used by `tools/pandora_sdp.c` and the experiments in `docs/` | https://www.bluez.org | LGPL-2.1 |
+
+Android Auto is a trademark of Google LLC. OpenAuto and this project are not affiliated with or
+endorsed by Google, GM, Chevrolet, LG or Pandora.
 
 ## Legal / provenance
 
