@@ -1,0 +1,255 @@
+diff --git a/mlpi/video.py b/mlpi/video.py
+index 83bee31..3f1b727 100644
+--- a/mlpi/video.py
++++ b/mlpi/video.py
+@@ -91,6 +91,33 @@ class Rgb565Converter:
+         return bytes(out)
+ 
+ 
++def _changed_rows(old: bytearray, new: memoryview, stride: int,
++                  height: int) -> tuple[int, int]:
++    """First and last row that differ, or (-1, -1) when the frames are equal.
++
++    Slice comparisons on memoryviews allocate nothing per row, and the common
++    "nothing moved" case is a single C-level compare. This runs in the aa-video
++    thread, so the point is as much about not holding the GIL in a Python loop as
++    about the CPU it saves.
++    """
++    view = memoryview(old)
++    try:
++        if view == new:
++            return -1, -1
++        first = 0
++        for first in range(height):
++            o = first * stride
++            if view[o:o + stride] != new[o:o + stride]:
++                break
++        for last in range(height - 1, first - 1, -1):
++            o = last * stride
++            if view[o:o + stride] != new[o:o + stride]:
++                return first, last
++        return first, first
++    finally:
++        view.release()
++
++
+ class VideoFrame:
+     """The latest decoded video frame (RGB565 LE) with dirty-row tracking."""
+ 
+@@ -111,29 +138,28 @@ class VideoFrame:
+     def frame_bytes(self) -> int:
+         return self.width * self.height * 2
+ 
+-    def update(self, frame: bytes) -> bool:
+-        """Publish a new frame; returns False if nothing changed."""
+-        if len(frame) != self.frame_bytes:
+-            raise ValueError(f"frame is {len(frame)} bytes, want {self.frame_bytes}")
++    def update(self, frame) -> bool:
++        """Publish a new frame; returns False if nothing changed.
++
++        ``frame`` may be bytes, bytearray or a memoryview. The changed rows are copied
++        into ``self.pixels`` before this returns, so the AA decoder can hand us a view
++        over its own RGB565 buffer and skip one 768 KB copy per frame.
++        """
++        total = self.frame_bytes
++        if len(frame) != total:
++            raise ValueError(f"frame is {len(frame)} bytes, want {total}")
+         stride = self.width * 2
++        new = frame if isinstance(frame, memoryview) else memoryview(frame)
++        if new.format != "B":
++            new = new.cast("B")
+         with self.changed:
+             old = self.pixels
+-            first = last = -1
+-            for row in range(self.height):
+-                o = row * stride
+-                if old[o:o + stride] != frame[o:o + stride]:
+-                    first = row
+-                    break
++            first, last = _changed_rows(old, new, stride, self.height)
+             if first < 0:
+                 self.frames += 1
+                 return False
+-            for row in range(self.height - 1, first - 1, -1):
+-                o = row * stride
+-                if old[o:o + stride] != frame[o:o + stride]:
+-                    last = row
+-                    break
+             start, end = first * stride, (last + 1) * stride
+-            old[start:end] = frame[start:end]
++            old[start:end] = new[start:end]
+             self.version += 1
+             self.frames += 1
+             self._history.append((self.version, (0, first, self.width, last + 1)))
+diff --git a/mlpi/rfb.py b/mlpi/rfb.py
+index 973729c..7967c40 100644
+--- a/mlpi/rfb.py
++++ b/mlpi/rfb.py
+@@ -196,6 +196,18 @@ class RfbConnection:
+         with self._send_lock:
+             self.sock.sendall(data)
+ 
++    def _send_parts(self, parts: list) -> None:
++        """Send buffers back-to-back without joining them into one copy.
++
++        Two ``sendall`` calls instead of one ``sendmsg``: sendmsg may return a short
++        count on a blocking stream socket, and a partial-write loop is not worth it
++        to save one syscall per frame. The point here is to avoid a second full-frame
++        copy of the pixel data.
++        """
++        with self._send_lock:
++            for part in parts:
++                self.sock.sendall(part)
++
+     def run(self) -> None:
+         log.info("VNC connection #%d from %s", self.number, self.peer)
+         self._event("vnc_connect")
+@@ -467,17 +479,16 @@ class RfbConnection:
+         pixels = self.canvas.encode_rect(encoder, x0, y0, width, height)
+         encoding = self._preferred_fb_encoding()
+ 
+-        # Raw rectangle: rectangle header followed by exactly w*h pixel bytes.
+-        framebuffer_rect = (struct.pack("!HHHHi", x0, y0, width, height, encoding)
+-                            + pixels)
+-        rects = [framebuffer_rect]
++        # Raw rectangle: a 12-byte header followed by exactly w*h pixel bytes.
++        rect_header = struct.pack("!HHHHi", x0, y0, width, height, encoding)
+ 
+-        # MirrorLink Context Information must precede framebuffer data.
++        # MirrorLink Context Information must precede the framebuffer rectangle.
++        extra = []
+         if self.context_enabled and self.server.context_info is not None:
+             context = self.server.context_info()
+             if not incremental or context != self._context_sent:
+                 app_id, trust, app_cat, content_cat = context
+-                rects.insert(0, ml.context_information_rect(
++                extra.append(ml.context_information_rect(
+                     self.canvas.width, self.canvas.height,
+                     app_id=app_id, trust=trust,
+                     app_category=app_cat, content_category=content_cat))
+@@ -488,12 +499,19 @@ class RfbConnection:
+                                 app_category=f"0x{app_cat:08x}")
+                 self._context_sent = context
+ 
+-        update = struct.pack("!BxH", 0, len(rects)) + b"".join(rects)
+-        self._send(update)
+-        log.info("VNC #%d TX framebuffer: rect=%d,%d %dx%d encoding=Raw "
+-                 "pixel_bytes=%d update_bytes=%d incremental=%s",
+-                 self.number, x0, y0, width, height, len(pixels), len(update),
+-                 incremental)
++        # Header, optional context rects and the pixels go out as separate buffers:
++        # b"".join() used to copy the whole frame a second time.
++        parts = [struct.pack("!BxH", 0, len(extra) + 1)]
++        parts.extend(extra)
++        parts.append(rect_header)
++        parts.append(pixels)
++        self._send_parts(parts)
++        # Per-frame logging is guarded: it used to write one line to the log file and
++        # stderr for every rectangle, i.e. tens of writes per second to the SD card.
++        if self._should_log(MSG_FB_UPDATE_REQUEST):
++            log.info("VNC #%d TX framebuffer: rect=%d,%d %dx%d encoding=Raw "
++                     "pixel_bytes=%d incremental=%s",
++                     self.number, x0, y0, width, height, len(pixels), incremental)
+ 
+ 
+ def _intersect(a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+diff --git a/mlpi/avdecode.py b/mlpi/avdecode.py
+index 9ffeec0..71230cf 100644
+--- a/mlpi/avdecode.py
++++ b/mlpi/avdecode.py
+@@ -132,8 +132,13 @@ class AvDecoder:
+         self._dst = (_VP * 4)(start, None, None, None)
+         self._dst_stride = (_INT * 4)(full_w * 2, 0, 0, 0)
+ 
+-    def decode(self, data: bytes) -> list[bytes]:
+-        """Feed one access unit; returns the pictures it completed (usually one)."""
++    def decode(self, data: bytes) -> list:
++        """Feed one access unit; returns the pictures it completed (usually one).
++
++        Pictures are memoryviews over the decoder's output buffer, so the caller must
++        publish or copy them before the next ``decode()`` call. ``VideoFrame.update``
++        does that.
++        """
+         lib, c = self.lib, self.lib.avcodec
+         buf = lib.avutil.av_malloc(len(data) + PADDING)
+         if not buf:
+@@ -148,10 +153,13 @@ class AvDecoder:
+             raise DecoderError(f"avcodec_send_packet: {ret}")
+         pictures = []
+         while c.avcodec_receive_frame(self.ctx, self.frame) >= 0:
++            if pictures:
++                # The next render overwrites self.out: keep the earlier picture.
++                pictures[-1] = bytes(pictures[-1])
+             pictures.append(self._convert())
+         return pictures
+ 
+-    def _convert(self) -> bytes:
++    def _convert(self):
+         head = _FrameHead.from_address(self.frame.value)
+         if not (0 < head.width <= 8192 and 0 < head.height <= 8192) or \
+                 not self.lib.avutil.av_get_pix_fmt_name(head.format):
+@@ -167,7 +175,9 @@ class AvDecoder:
+         base = ctypes.addressof(self.out)
+         for offset, run in self.overlay:
+             ctypes.memmove(base + offset, run, len(run))
+-        return ctypes.string_at(self.out, self.out_bytes)
++        # A view, not string_at(): the frame is copied into the VideoFrame by the
++        # caller, and on a 4-core A53 that saved copy is worth more than it looks.
++        return memoryview(self.out).cast("B")[: self.out_bytes]
+ 
+     def close(self) -> None:
+         if self.ctx:
+diff --git a/mlpi/screen.py b/mlpi/screen.py
+index c85877f..80fa387 100644
+--- a/mlpi/screen.py
++++ b/mlpi/screen.py
+@@ -20,8 +20,10 @@ from .session import STAGE_NAMES, Session
+ class StatusScreen:
+     def __init__(self, canvas: cv.Canvas, *, session: Session | None = None,
+                  variant_name: Callable[[], str] = lambda: "-",
+-                 phone_status: Callable[[], str] | None = None) -> None:
++                 phone_status: Callable[[], str] | None = None,
++                 visible: Callable[[], bool] | None = None) -> None:
+         self.canvas = canvas
++        self.visible = visible
+         self.phone_status = phone_status
+         self.session = session
+         self.variant_name = variant_name
+@@ -160,12 +162,16 @@ class StatusScreen:
+ 
+     def run(self) -> None:
+         while not self._stop.is_set():
+-            self._tick += 1
+-            try:
+-                self.refresh()
+-            except Exception:  # noqa: BLE001 - drawing must never take the server down
+-                import logging
+-                logging.getLogger(__name__).exception("screen refresh failed")
++            # While the car is looking at the phone video this canvas is not the
++            # active source: redrawing it costs CPU, holds the GIL and commit()
++            # wakes every RFB sender for nothing.
++            if self.visible is None or self.visible():
++                self._tick += 1
++                try:
++                    self.refresh()
++                except Exception:  # noqa: BLE001 - drawing must never take the server down
++                    import logging
++                    logging.getLogger(__name__).exception("screen refresh failed")
+             self._stop.wait(1.0)
+ 
+     def stop(self) -> None:
+diff --git a/mlpi/runner.py b/mlpi/runner.py
+index f6e6e91..132533c 100644
+--- a/mlpi/runner.py
++++ b/mlpi/runner.py
+@@ -270,7 +270,8 @@ def run(cfg: Config) -> int:
+     screen = StatusScreen(
+         canvas, session=session,
+         variant_name=lambda: variants.current.name + (" (LOCKED)" if variants.locked else ""),
+-        phone_status=(lambda: phone_link.status) if phone_link else None)
++        phone_status=(lambda: phone_link.status) if phone_link else None,
++        visible=lambda: switch.showing(canvas))
+     guarded("screen", screen.run, stop, session)
+     router = InputRouter(screen, switch)
+     from .aa import AaVideoSource
+

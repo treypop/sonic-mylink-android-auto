@@ -1,0 +1,23 @@
+# Visual Studio
+*.ncb
+*.suo
+*.user
+*.obj
+*.pdb
+*.ilk
+Debug/
+Release/
+STANDARDSDK_500*/
+
+# Build output
+*.exe
+*.dll
+
+# Python
+__pycache__/
+*.pyc
+
+# Captures / logs
+*.log
+*.btsnoop
+captures/
